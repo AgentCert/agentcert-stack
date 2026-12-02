@@ -4,11 +4,10 @@
 
 **Bootstrap kit for the LLM gateway every AgentCert workload talks to.**
 
-This repository is the **source of truth** for the LiteLLM proxy that fronts Azure
-OpenAI, Google Gemini, OpenAI, and OpenRouter for every component in the AgentCert
-platform. It ships a model registry, Langfuse callbacks, Docker Compose for local
-development, Kubernetes manifests for production, and a smart bring-up script that
-synchronises credentials and deployment names across the rest of the monorepo.
+This module provides a LiteLLM model registry and Docker Compose setup for local
+development. Its deployment script applies the standalone Kubernetes manifests under
+[`agent-charts/litellm`](../agent-charts/litellm) and synchronises the ChaosCenter
+server's endpoint. The ACE platform Helm chart also has its own LiteLLM service.
 
 ![LiteLLM](https://img.shields.io/badge/LiteLLM-v1.82.0--stable-1C3D5A?style=flat-square)
 ![Kubernetes](https://img.shields.io/badge/Kubernetes-1.28+-326CE5?style=flat-square&logo=kubernetes)
@@ -45,12 +44,13 @@ A single endpoint — `http://litellm-proxy.litellm.svc.cluster.local:4000` (or
   `LITELLM_MASTER_KEY`; the proxy holds the real provider keys.
 - **Routes by model alias** — agents request `gpt-4o`, `gemini-3-flash`, etc.; the proxy
   picks the right backend.
-- **Falls back** to free tiers automatically when configured.
+- Exposes the `auto-free` OpenRouter alias when its API key is configured.
 - **Reports every call to Langfuse** (request, response, tokens, latency) so the
   certifier can build a trace-driven scorecard.
 
-Without this stack up, the rest of AgentCert won't work — the agents, the certifier
-pipeline, and the chaos experiment runners all assume the proxy is reachable.
+Agents configured to use this standalone gateway need its endpoint to be reachable.
+The ACE platform chart provides another LiteLLM deployment route; configure agents
+with the endpoint for the route you actually installed.
 
 ---
 
@@ -63,12 +63,14 @@ agentcert-stack/
 │   ├── litellm_config.yaml           # Model registry + Langfuse callbacks + retry policy
 │   ├── litellm-deployment.yaml       # Production K8s: Namespace + Secret + ConfigMap +
 │   │                                 #                 Deployment + Service + ServiceAccount
-│   ├── .env                          # Credential template (overwritten by build-litellm.sh)
 │   ├── build-litellm.sh              # Caches the LiteLLM image; --deploy: validate + apply + sync
 │   └── QUICK_START.md                # Step-by-step setup guide
 ├── LICENSE
 └── README.md
 ```
+
+The deployment script reads and updates the **monorepo root** `.env` file, not a
+file under `litellm-setup/`.
 
 ---
 
@@ -78,13 +80,13 @@ From [`litellm-setup/litellm_config.yaml`](litellm-setup/litellm_config.yaml):
 
 | Alias | Provider | Context window | Notes |
 |---|---|---|---|
-| `gemini-3-flash` | Google Generative Language | 1M | **Default model** |
+| `gemini-3-flash` | Google Generative Language | 1M | |
 | `gemini-2.5-flash` | Google Generative Language | 1M | |
 | `gemini-2.5-flash-lite` | Google Generative Language | 1M | |
-| `gpt-4o` | Azure OpenAI | 128K | 16.4K max output |
-| `auto-free` | OpenRouter free tier (with fallbacks) | varies | Free-credit safety net |
+| Value of `AZURE_OPENAI_DEPLOYMENT` (for example `gpt-4o`) | Azure OpenAI | 128K | Default model is `gpt-4o` in the Compose config |
+| `auto-free` | OpenRouter free tier | varies | Requires an OpenRouter key |
 
-Retry policy: **3 retries with 2 s backoff**. Langfuse success and failure callbacks are
+Retry policy: **5 retries with 2 s backoff** in the Compose config. Langfuse success and failure callbacks are
 enabled for every model.
 
 ---
@@ -94,30 +96,24 @@ enabled for every model.
 ```bash
 cd litellm-setup
 
-# 1. Provide credentials (.env is git-ignored)
-cat > .env <<'EOF'
-LITELLM_MASTER_KEY=sk-agentcert-dev
-GEMINI_API_KEY=...
-OPENROUTER_API_KEY=...
-AZURE_OPENAI_KEY=...
-AZURE_OPENAI_ENDPOINT=https://<resource>.openai.azure.com/
-LANGFUSE_HOST=https://cloud.langfuse.com
-LANGFUSE_PUBLIC_KEY=pk-...
-LANGFUSE_SECRET_KEY=sk-...
-EOF
+# 1. Configure ../../.env from ../../.env.example if it does not exist.
+# Set LITELLM_MASTER_KEY and the keys for each provider you intend to use.
 
-# 2. Start
-docker compose -f docker-compose-litellm.yml up -d
+# 2. Start with the monorepo root environment file.
+docker compose --env-file ../../.env -f docker-compose-litellm.yml up -d
 
-# 3. Verify
-curl -fsS http://localhost:14000/health/liveliness
+# 3. Verify (the example model requires Azure credentials and deployment settings).
+curl -fsS http://localhost:14000/health/readiness
+set -a; source ../../.env; set +a
 curl -s -X POST http://localhost:14000/v1/chat/completions \
   -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"model":"gemini-3-flash","messages":[{"role":"user","content":"hello"}]}'
+  -d '{"model":"gpt-4o","messages":[{"role":"user","content":"hello"}]}'
 ```
 
-Endpoint inside the Compose network: `http://litellm:4000`. On the host: `http://localhost:14000`.
+Endpoint inside the Compose network: `http://litellm-proxy:4000`. On the host:
+`http://localhost:14000`. Replace `gpt-4o` in the smoke test if your
+`AZURE_OPENAI_DEPLOYMENT` uses another alias.
 
 ---
 
@@ -141,6 +137,10 @@ callbacks), the `Deployment` (`litellm/litellm:v1.82.0-stable`, 512Mi/1Gi memory
 100m/500m CPU, HTTP `/health/liveliness` probes), the `ClusterIP` `Service` on `:4000`,
 and the `ServiceAccount`.
 
+This direct-apply manifest is a sample with placeholder secrets and a separate
+Gemini/OpenRouter model list. It does not use the Compose config's Azure alias.
+Use the script below for the current AgentCert Kubernetes integration.
+
 ### B — Driven by `build-litellm.sh` (recommended)
 
 ```bash
@@ -149,7 +149,7 @@ cd litellm-setup
 ```
 
 Without `--deploy` the script only pulls and caches the LiteLLM image locally and
-changes nothing in the cluster. With `--deploy` it reads `.env`, prompts for a deployment **profile** (`azure` / `openai` /
+changes nothing in the cluster. With `--deploy` it reads the monorepo-root `.env`, prompts for a deployment **profile** (`azure` / `openai` /
 `all`), validates that the keys for that profile are present, applies the manifests,
 and — if a `litmusportal-server` deployment exists in the cluster — syncs
 `http://litellm-proxy.litellm.svc.cluster.local:4000/v1` into its env so AgentCert
@@ -186,7 +186,7 @@ A 230-line bash driver in [`litellm-setup/build-litellm.sh`](litellm-setup/build
 At a glance (with `--deploy`; without it the script only resolves the image from
 `.env` and caches it locally):
 
-1. Sources `.env` (and verifies the keys for the chosen profile).
+1. Reads the monorepo-root `.env` (and verifies the keys for the chosen profile).
 2. Prompts the operator for the profile — `azure`, `openai`, or `all`.
 3. Searches for a downstream `agent-charts/litellm/` directory in two locations relative
    to itself:
@@ -194,14 +194,16 @@ At a glance (with `--deploy`; without it the script only resolves the image from
    LITELLM_DIR_DEFAULT_A="${SCRIPT_DIR}/../agent-charts/litellm"
    LITELLM_DIR_DEFAULT_B="${SCRIPT_DIR}/../../agent-charts/litellm"
    ```
-4. Applies the manifests there, substituting `LITELLM_MODEL_NAME` and other
-   profile-specific values into the rendered ConfigMap.
+4. Applies the manifests there, substituting the Azure deployment name for the
+   `LITELLM_MODEL_NAME` placeholder in its ConfigMap. It creates the Secret from
+   `.env` and sets the resolved image on the Deployment.
 5. If `litmusportal-server` is running, patches its env to point at the freshly-deployed
    proxy DNS.
-6. Writes the final image tag + profile back into `.env`.
+6. Writes the final image tag + profile back into the monorepo-root `.env`.
 
-The result is **idempotent** — re-running it picks up any credential changes and rolls
-the Deployment without manual `kubectl` plumbing.
+The profile controls which credentials the script validates. All profiles use the same
+LiteLLM image; the script does not generate a different model list per profile.
+Re-running it picks up credential changes and restarts the Deployment.
 
 ---
 
@@ -209,11 +211,12 @@ the Deployment without manual `kubectl` plumbing.
 
 | Repo | Role |
 |---|---|
-| **`agentcert-stack`** *(this repo)* | Source of truth: `litellm_config.yaml`, base manifests, bring-up script |
-| [`agent-charts/litellm`](../agent-charts/litellm) | Downstream consumer: the **rendered** manifests with the `custom_callbacks.py` LegacySpanEmitter for Langfuse |
+| **`agentcert-stack`** *(this repo)* | Compose model registry (`litellm_config.yaml`), sample direct-apply manifest, and deployment script |
+| [`agent-charts/litellm`](../agent-charts/litellm) | Kubernetes manifests consumed by the deployment script, including its own ConfigMap and `custom_callbacks.py` |
 
-`build-litellm.sh` is the bridge — it owns the template-to-manifest pipeline so the two
-trees stay in sync without hand-edits.
+`build-litellm.sh` applies the Kubernetes manifests and replaces the Azure model-name
+placeholder. It does **not** copy `litellm_config.yaml` into the Kubernetes ConfigMap;
+update both model lists when changing aliases used in both deployment routes.
 
 ---
 
