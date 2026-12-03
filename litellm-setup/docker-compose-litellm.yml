@@ -33,6 +33,15 @@ services:
       # Gemini API Key
       - GEMINI_API_KEY=${GEMINI_API_KEY}
 
+      # Amazon Bedrock via IAM (claude-* aliases). Deliberately no
+      # AWS_BEARER_TOKEN_BEDROCK: LiteLLM would prefer it over IAM.
+      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
+      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
+      # Set only for temporary (access-portal / STS) credentials; expires.
+      - AWS_SESSION_TOKEN=${AWS_SESSION_TOKEN:-}
+      - AWS_BEDROCK_ROLE_ARN=${AWS_BEDROCK_ROLE_ARN}
+      - AWS_BEDROCK_REGION=${AWS_BEDROCK_REGION:-us-east-1}
+
       # Azure OpenAI
       - AZURE_OPENAI_KEY=${AZURE_OPENAI_KEY}
       - AZURE_OPENAI_ENDPOINT=${AZURE_OPENAI_ENDPOINT}
