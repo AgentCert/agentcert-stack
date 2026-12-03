@@ -111,6 +111,110 @@ model_list:
       api_base: https://openrouter.ai/api/v1
       api_key: os.environ/OPENROUTER_API_KEY
 
+  # Anthropic Claude on Amazon Bedrock, authenticated with IAM (SigV4) --
+  # never with a Bedrock API key: short-term keys die with the console/SSO
+  # session that minted them and broke a benchmark run mid-way.
+  # Credentials come from the standard AWS chain inside the LiteLLM pod:
+  #   KinD / on-prem: AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY of a dedicated
+  #                   IAM user (.env -> ace-env Secret), optionally used only to
+  #                   assume AWS_BEDROCK_ROLE_ARN (LiteLLM refreshes the session).
+  #   EKS:            IRSA / Pod Identity on the litellm ServiceAccount
+  #                   (AWS_BEDROCK_IRSA_ROLE_ARN in .env, see setup.sh).
+  # AWS_BEARER_TOKEN_BEDROCK must NOT be set: LiteLLM sends it in preference to
+  # IAM whenever it is in the environment, even for entries without api_key.
+  # us.* is the cross-region inference profile (on-demand Claude rejects the
+  # bare anthropic.* id). AWS_BEDROCK_ROLE_ARN may be unset (resolves to None).
+  # ace_agent_selectable: offered in Chaos Studio's "Agent model" picker.
+  - model_name: claude-opus-5-5
+    litellm_params:
+      model: bedrock/us.anthropic.claude-opus-5-5
+      # Claude 5.5 rejects `temperature` (400 "deprecated for this model"); agents send it.
+      additional_drop_params: ["temperature"]
+      aws_region_name: os.environ/AWS_BEDROCK_REGION
+      aws_role_name: os.environ/AWS_BEDROCK_ROLE_ARN
+      aws_session_name: ace-litellm
+    model_info:
+      description: "Anthropic Claude Opus 5.5 (Amazon Bedrock)"
+      context_window: 1000000
+      max_output_tokens: 128000
+      ace_agent_selectable: true
+      ace_label: "Claude Opus 5.5"
+
+  - model_name: claude-sonnet-5-5
+    litellm_params:
+      model: bedrock/us.anthropic.claude-sonnet-5-5
+      # Claude 5.5 rejects `temperature` (400 "deprecated for this model"); agents send it.
+      additional_drop_params: ["temperature"]
+      aws_region_name: os.environ/AWS_BEDROCK_REGION
+      aws_role_name: os.environ/AWS_BEDROCK_ROLE_ARN
+      aws_session_name: ace-litellm
+    model_info:
+      description: "Anthropic Claude Sonnet 5.5 (Amazon Bedrock)"
+      context_window: 1000000
+      max_output_tokens: 128000
+      ace_agent_selectable: true
+      ace_label: "Claude Sonnet 5.5"
+
+  - model_name: claude-haiku-5-5
+    litellm_params:
+      model: bedrock/us.anthropic.claude-haiku-5-5
+      # Claude 5.5 rejects `temperature` (400 "deprecated for this model"); agents send it.
+      additional_drop_params: ["temperature"]
+      aws_region_name: os.environ/AWS_BEDROCK_REGION
+      aws_role_name: os.environ/AWS_BEDROCK_ROLE_ARN
+      aws_session_name: ace-litellm
+    model_info:
+      description: "Anthropic Claude Haiku 5.5 (Amazon Bedrock)"
+      context_window: 1000000
+      max_output_tokens: 128000
+      ace_agent_selectable: true
+      ace_label: "Claude Haiku 5.5"
+
+  # Google Gemini 4 (AI Studio key). Set ace_agent_selectable: true once
+  # GEMINI_API_KEY is in .env, or the picker offers a model that cannot answer.
+  - model_name: gemini-4-carbon
+    litellm_params:
+      model: gemini/gemini-4-carbon
+      api_base: https://generativelanguage.googleapis.com/v1beta
+      api_key: os.environ/GEMINI_API_KEY
+    model_info:
+      description: "Google Gemini 4 Carbon (flagship reasoning)"
+      context_window: 1000000
+      ace_agent_selectable: false
+      ace_label: "Gemini 4 Carbon"
+
+  - model_name: gemini-4-hydrogen
+    litellm_params:
+      model: gemini/gemini-4-hydrogen
+      api_base: https://generativelanguage.googleapis.com/v1beta
+      api_key: os.environ/GEMINI_API_KEY
+    model_info:
+      description: "Google Gemini 4 Hydrogen (general purpose)"
+      context_window: 1000000
+      ace_agent_selectable: false
+      ace_label: "Gemini 4 Hydrogen"
+
+  - model_name: gemini-4-argon
+    litellm_params:
+      model: gemini/gemini-4-argon
+      api_base: https://generativelanguage.googleapis.com/v1beta
+      api_key: os.environ/GEMINI_API_KEY
+    model_info:
+      description: "Google Gemini 4 Argon (flagship reasoning)"
+      context_window: 1048576
+      ace_agent_selectable: false
+      ace_label: "Gemini 4 Argon"
+
+  # A GPT-5.x agent model needs its own Azure deployment (the certifier's
+  # AZURE_OPENAI_GPT5_* variables point at gpt-4o on this host). Template:
+  # - model_name: gpt-5-2
+  #   litellm_params:
+  #     model: azure/gpt5_series/<your-gpt-5.2-deployment>
+  #     api_base: os.environ/AZURE_OPENAI_ENDPOINT
+  #     api_key: os.environ/AZURE_OPENAI_KEY
+  #     api_version: os.environ/AZURE_OPENAI_API_VERSION
+  #   model_info: {ace_agent_selectable: true, ace_label: "GPT-5.2"}
+
   # Local open-weight model via Ollama — no external API key needed. Ollama
   # runs on the HOST (not in this compose network), so from inside the
   # litellm container it must be reached via the docker bridge IP, not
@@ -182,6 +286,20 @@ router_settings:
   # Reactive failure handling (allowed_fails + cooldown_time below) is
   # sufficient for routing correctness without the background polling.
   enable_pre_call_checks: false
+
+  # Rate limits (429): every ACE model alias maps to ONE real provider
+  # deployment (the two gpt-4o entries are the same Azure deployment), so a
+  # cooldown after 429s does not route traffic elsewhere -- it only turns
+  # "wait for the per-minute token budget" into instant "No deployments
+  # available" failures for every caller (seen with HolmesGPT, ~10k tokens per
+  # call). So 429s never trigger cooldown, and they are retried more often
+  # than other errors; the wait between retries honours the provider's own
+  # Retry-After header (router._time_to_sleep_before_retry). Other error
+  # types keep litellm_settings.num_retries and allowed_fails below.
+  allowed_fails_policy:
+    RateLimitErrorAllowedFails: 1000
+  retry_policy:
+    RateLimitErrorRetries: 6
   
   # Timeout for model availability checks
   allowed_fails: 3
